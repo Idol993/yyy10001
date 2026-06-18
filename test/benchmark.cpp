@@ -1,21 +1,18 @@
 /**
  * @file benchmark.cpp
- * @brief 百万级QPS性能压测工具
+ * @brief 百万级QPS性能压测工具 - 完整矩阵压测版
  *
- * 压测场景：
- *   Scene 1: 多生产者 + 多消费者，64B小消息（模拟交易/日志）
- *   Scene 2: 多生产者 + 多消费者，1KB中等消息（模拟业务包）
- *   Scene 3: 多生产者 + 多消费者，批量消费模式对比
- *   Scene 4: 单生产单消费端到端延迟微基准
+ * 压测矩阵：
+ *   Group 1: 不同消息大小 (64B / 256B / 1KB / 4KB / 16KB) × 4P4C
+ *   Group 2: 不同线程数 (1P1C / 2P2C / 4P4C / 8P8C) × 64B
+ *   Group 3: 批量消费模式对比 (per-msg / batch32 / batch128)
+ *   Group 4: 端到端延迟微基准 (单线程乒乓 64B / 1KB / 4KB)
  *
- * 输出指标：
- *   - Throughput (QPS): 每秒完成的 publish+consume 配对数
- *   - Avg Latency (us): 端到端平均延迟（publish → consume 间隔）
- *   - P50 / P99 / P999 Latency (us): 分位延迟
- *   - CPU时间墙钟时间比（衡量并发度）
+ * 输出指标：QPS / Avg(us) / P50(us) / P99(us) / P999(us)
  */
 
 #include "mq/message_queue.h"
+#include "mq/platform.h"
 #include <atomic>
 #include <thread>
 #include <vector>
@@ -24,47 +21,45 @@
 #include <cstring>
 #include <chrono>
 #include <algorithm>
-#include <cmath>
 #include <random>
-#include <sstream>
 #include <string>
-#include <iomanip>
+#include <cstdint>
+#include <cmath>
 
 struct BenchConfig {
     int producers = 4;
     int consumers = 4;
     std::size_t msg_size = 64;
-    std::size_t capacity = 1 << 17; // 131072
-    std::uint64_t total_msgs = 5 * 1000 * 1000; // 500万条
+    std::size_t capacity = 1 << 17;
+    std::uint64_t total_msgs = 5000000;
     bool batch_mode = false;
     std::size_t batch_size = 32;
 };
 
 struct BenchResult {
     std::string name;
-    double wall_sec;
-    double throughput_qps;
-    double avg_latency_us;
-    double p50_latency_us;
-    double p99_latency_us;
-    double p999_latency_us;
-    std::uint64_t total_msgs;
+    double wall_sec = 0;
+    double throughput_qps = 0;
+    double avg_latency_us = 0;
+    double p50_latency_us = 0;
+    double p99_latency_us = 0;
+    double p999_latency_us = 0;
+    std::uint64_t total_msgs = 0;
 };
 
 static void print_sep() {
-    std::printf("-------------------------------------------------------------------------"
-                "----------------\n");
+    std::printf("---------------------------------------------------------------------------------------\n");
 }
 
 static void print_header() {
     print_sep();
-    std::printf("%-22s %10s %12s %12s %10s %10s %10s\n",
+    std::printf("%-22s %10s %12s %10s %10s %10s %10s\n",
         "Scene", "Msgs", "QPS", "Avg(us)", "P50(us)", "P99(us)", "P999(us)");
     print_sep();
 }
 
 static void print_result(const BenchResult& r) {
-    std::printf("%-22s %10llu %12.0f %12.2f %10.2f %10.2f %10.2f\n",
+    std::printf("%-22s %10llu %12.0f %10.2f %10.2f %10.2f %10.2f\n",
         r.name.c_str(),
         (unsigned long long)r.total_msgs,
         r.throughput_qps,
@@ -75,12 +70,10 @@ static void print_result(const BenchResult& r) {
     print_sep();
 }
 
-// ============ 核心压测函数 ============
 static BenchResult run_benchmark(const std::string& name, const BenchConfig& cfg) {
     using namespace std::chrono;
     mq::MessageQueue mq({cfg.capacity, "bench_" + name});
 
-    // 填充随机数（避免内存页写时复制干扰）
     std::vector<std::uint8_t> pattern_buf(cfg.msg_size);
     std::mt19937 rng(12345);
     for (auto& b : pattern_buf) b = (std::uint8_t)(rng() & 0xFF);
@@ -88,43 +81,33 @@ static BenchResult run_benchmark(const std::string& name, const BenchConfig& cfg
     std::atomic<std::uint64_t> prod_seq{0};
     std::atomic<std::uint64_t> cons_count{0};
     std::atomic<bool> start_flag{false};
+    std::atomic<bool> prod_done{false};
 
-    // 延迟采样（每个消费者记录一部分，避免全量记录开销）
-    constexpr std::size_t SAMPLE_MOD = 64; // 每64条采1条
+    constexpr std::size_t SAMPLE_MOD = 64;
     const std::size_t samples_expected =
         (cfg.total_msgs / SAMPLE_MOD) + cfg.consumers * 100;
     std::vector<std::vector<std::uint64_t>> lat_samples(cfg.consumers);
     for (auto& v : lat_samples) v.reserve(samples_expected / cfg.consumers + 1024);
 
-    // ============ 生产者 ============
     auto producer_fn = [&](int tid) {
         (void)tid;
-        while (!start_flag.load(std::memory_order_acquire)) {
-            // 自旋等待起跑
-        }
+        while (!start_flag.load(std::memory_order_acquire)) {}
         std::uint64_t local_seq;
         while ((local_seq = prod_seq.fetch_add(1, std::memory_order_relaxed)) < cfg.total_msgs) {
-            // 零拷贝路径
             try {
                 mq::MessageBuilder builder(cfg.msg_size);
                 std::uint8_t* dst = builder.data();
-                // 简单memcpy模拟业务写载荷（也用零拷贝，dst即最终内存）
                 if (cfg.msg_size <= pattern_buf.size()) {
                     std::memcpy(dst, pattern_buf.data(), cfg.msg_size);
                 } else {
-                    // 大包：用pattern重复填充
                     for (std::size_t off = 0; off < cfg.msg_size; off += pattern_buf.size()) {
                         std::size_t n = std::min(pattern_buf.size(), cfg.msg_size - off);
                         std::memcpy(dst + off, pattern_buf.data(), n);
                     }
                 }
-                // 写入头部序号（完整性校验用）
                 std::memcpy(dst, &local_seq, sizeof(local_seq));
-                while (!mq.publish(std::move(builder), 5ull * 1000 * 1000 * 1000)) {
-                    // 队列满了重试（5s超时）
-                    mq::MessageBuilder b2(cfg.msg_size);
-                    std::memcpy(b2.data(), dst, cfg.msg_size);
-                    builder = std::move(b2);
+                if (!mq.publish(std::move(builder), 5ull * 1000 * 1000 * 1000)) {
+                    break;
                 }
             } catch (const std::exception& e) {
                 std::fprintf(stderr, "producer exception: %s\n", e.what());
@@ -133,32 +116,31 @@ static BenchResult run_benchmark(const std::string& name, const BenchConfig& cfg
         }
     };
 
-    // ============ 消费者（非批量） ============
     auto consumer_fn = [&](int tid) {
         auto& my_samples = lat_samples[tid];
         while (!start_flag.load(std::memory_order_acquire)) {}
         std::uint64_t local_cnt = 0;
         mq::MessageView view;
-        while (cons_count.load(std::memory_order_acquire) < cfg.total_msgs) {
-            if (mq.pop_blocking(view, 10 * 1000 * 1000)) { // 10ms超时
+        while (true) {
+            if (mq.pop_blocking(view, 10 * 1000 * 1000)) {
                 ++local_cnt;
                 cons_count.fetch_add(1, std::memory_order_relaxed);
-                // 采样延迟
                 if ((local_cnt & (SAMPLE_MOD - 1)) == 0) {
                     my_samples.push_back(view.e2e_latency_ns);
                 }
+            } else {
+                if (prod_done.load(std::memory_order_acquire) && mq.empty()) break;
             }
         }
     };
 
-    // ============ 消费者（批量） ============
     auto consumer_batch_fn = [&](int tid) {
         auto& my_samples = lat_samples[tid];
         while (!start_flag.load(std::memory_order_acquire)) {}
         std::uint64_t local_cnt = 0;
         std::vector<mq::MessageView> batch;
         batch.reserve(cfg.batch_size);
-        while (cons_count.load(std::memory_order_acquire) < cfg.total_msgs) {
+        while (true) {
             batch.clear();
             const std::size_t got = mq.pop_batch(batch, cfg.batch_size, 10 * 1000 * 1000);
             if (got > 0) {
@@ -169,11 +151,12 @@ static BenchResult run_benchmark(const std::string& name, const BenchConfig& cfg
                         my_samples.push_back(batch[i].e2e_latency_ns);
                     }
                 }
+            } else {
+                if (prod_done.load(std::memory_order_acquire) && mq.empty()) break;
             }
         }
     };
 
-    // 启动线程
     std::vector<std::thread> producers, consumers;
     for (int i = 0; i < cfg.producers; ++i) producers.emplace_back(producer_fn, i);
     for (int i = 0; i < cfg.consumers; ++i) {
@@ -181,20 +164,17 @@ static BenchResult run_benchmark(const std::string& name, const BenchConfig& cfg
         else                consumers.emplace_back(consumer_fn, i);
     }
 
-    // 起跑 + 计时
     const auto t_start = steady_clock::now();
     start_flag.store(true, std::memory_order_release);
 
-    // 等生产完
     for (auto& t : producers) t.join();
-    // 等消费完
+    prod_done.store(true, std::memory_order_release);
     for (auto& t : consumers) t.join();
     const auto t_end = steady_clock::now();
 
     const double wall_sec = duration<double>(t_end - t_start).count();
-    const std::uint64_t actual_msgs = std::min(cfg.total_msgs, cons_count.load());
+    const std::uint64_t actual_msgs = cons_count.load();
 
-    // 收集延迟样本并计算分位
     std::vector<std::uint64_t> all_lat;
     all_lat.reserve(samples_expected);
     for (auto& v : lat_samples) all_lat.insert(all_lat.end(), v.begin(), v.end());
@@ -204,7 +184,7 @@ static BenchResult run_benchmark(const std::string& name, const BenchConfig& cfg
         if (all_lat.empty()) return 0.0;
         const std::size_t idx = std::min(all_lat.size() - 1,
             (std::size_t)(all_lat.size() * p));
-        return all_lat[idx] / 1000.0; // ns -> us
+        return all_lat[idx] / 1000.0;
     };
 
     double avg_lat_us = 0;
@@ -226,13 +206,11 @@ static BenchResult run_benchmark(const std::string& name, const BenchConfig& cfg
     return result;
 }
 
-// ============ 端到端延迟微基准（单线程乒乓） ============
 static BenchResult run_latency_bench(const std::string& name, std::size_t msg_size) {
     using namespace std::chrono;
-    constexpr std::uint64_t ITERS = 200000; // 20万次
+    constexpr std::uint64_t ITERS = 200000;
     mq::MessageQueue mq({4096, "lat_bench"});
 
-    // warmup
     for (int i = 0; i < 1000; ++i) {
         mq::MessageBuilder b(msg_size);
         mq.publish(std::move(b));
@@ -274,7 +252,6 @@ static BenchResult run_latency_bench(const std::string& name, std::size_t msg_si
     return r;
 }
 
-// ============ 场景配置 ============
 static BenchConfig make_config(int prod, int cons, std::size_t size,
                                std::uint64_t total, bool batch = false,
                                std::size_t bs = 32) {
@@ -288,18 +265,40 @@ static BenchConfig make_config(int prod, int cons, std::size_t size,
     return c;
 }
 
-int main(int argc, char** argv) {
-    std::printf("\n");
-    std::printf("╔══════════════════════════════════════════════════════════════════════╗\n");
-    std::printf("║       MQ Middleware Performance Benchmark  (C++17, stdlib-only)     ║\n");
-    std::printf("╚══════════════════════════════════════════════════════════════════════╝\n\n");
+static void print_memory_report() {
+    auto& pool = mq::MemoryPool::instance();
+    std::printf("\n[MemoryPool Verification]\n");
+    std::printf("  %-12s %8s %8s %8s %s\n", "Class", "Size", "InUse", "Free", "Status");
+    std::printf("  %-12s %8s %8s %8s %s\n", "-----", "----", "-----", "----", "------");
+    bool leak_found = false;
+    for (std::size_t i = 0; i < 5; ++i) {
+        const std::size_t inuse = pool.slab_alloc_count(i);
+        const std::size_t free_cnt = pool.slab_free_count(i);
+        const char* status = (inuse == 0) ? "OK" : "LEAK";
+        if (inuse > 0) leak_found = true;
+        std::printf("  Slab[%zu]     %5zuB   %6zu   %6zu   %s\n",
+            i, mq::MemoryPool::SLAB_SIZES[i], inuse, free_cnt, status);
+    }
+    const std::size_t big = pool.big_block_count();
+    const char* big_status = (big == 0) ? "OK" : "LEAK";
+    if (big > 0) leak_found = true;
+    std::printf("  Big blocks    >16KB   %6zu        0   %s\n", big, big_status);
+    std::printf("  Total bytes in use: %zu (%.2f MB)\n",
+        pool.total_bytes_used(), pool.total_bytes_used() / 1024.0 / 1024.0);
+    std::printf("  Overall: %s\n", leak_found ? "LEAK DETECTED" : "NO LEAKS");
+    pool.shutdown();
+}
 
-    // 允许命令行调低消息数（快速验证编译通过）
+int main(int argc, char** argv) {
     std::uint64_t scale = 1;
     if (argc > 1) scale = std::strtoull(argv[1], nullptr, 10);
     if (scale == 0) scale = 1;
 
-    // 架构信息
+    std::printf("\n");
+    std::printf("=======================================================================\n");
+    std::printf("  MQ Middleware Performance Benchmark  (C++17, stdlib-only)\n");
+    std::printf("=======================================================================\n\n");
+
 #if defined(__x86_64__) || defined(_M_X64)
     std::printf("Arch: x86_64 | ");
 #elif defined(__aarch64__) || defined(_M_ARM64)
@@ -308,88 +307,94 @@ int main(int argc, char** argv) {
     std::printf("Arch: unknown | ");
 #endif
     std::printf("CPU threads: %u | Scale: %llux\n\n",
-        std::thread::hardware_concurrency(),
-        (unsigned long long)scale);
+        std::thread::hardware_concurrency(), (unsigned long long)scale);
 
-    // ==================================================
-    // 第一组：吞吐基准 - 4P+4C，不同消息大小
-    // ==================================================
-    std::printf("[Group 1] Throughput Benchmark - 4 producers + 4 consumers\n");
+    std::printf("[Group 1] Message Size Impact - 4P4C, varying payload\n");
     print_header();
     {
-        BenchResult r1 = run_benchmark("4P4C 64B",      make_config(4, 4, 64,      5000000/scale));
-        print_result(r1);
-        BenchResult r2 = run_benchmark("4P4C 256B",     make_config(4, 4, 256,     5000000/scale));
-        print_result(r2);
-        BenchResult r3 = run_benchmark("4P4C 1KB",      make_config(4, 4, 1024,    3000000/scale));
-        print_result(r3);
-        BenchResult r4 = run_benchmark("4P4C 4KB",      make_config(4, 4, 4096,    2000000/scale));
-        print_result(r4);
+        BenchResult r = run_benchmark("4P4C 64B",    make_config(4, 4, 64,    5000000/scale));
+        print_result(r);
+    }
+    {
+        BenchResult r = run_benchmark("4P4C 256B",   make_config(4, 4, 256,   5000000/scale));
+        print_result(r);
+    }
+    {
+        BenchResult r = run_benchmark("4P4C 1KB",    make_config(4, 4, 1024,  3000000/scale));
+        print_result(r);
+    }
+    {
+        BenchResult r = run_benchmark("4P4C 4KB",    make_config(4, 4, 4096,  2000000/scale));
+        print_result(r);
+    }
+    {
+        BenchResult r = run_benchmark("4P4C 16KB",   make_config(4, 4, 16384, 1000000/scale));
+        print_result(r);
     }
 
-    // ==================================================
-    // 第二组：并发扩展 - 固定总消息，扩展生产消费者数
-    // ==================================================
-    std::printf("\n[Group 2] Scalability Benchmark - 64B msg, varying threads\n");
+    std::printf("\n[Group 2] Thread Scalability - 64B msg, varying P/C count\n");
     print_header();
     {
-        BenchResult r1 = run_benchmark("1P1C 64B",      make_config(1, 1, 64, 3000000/scale));
-        print_result(r1);
-        BenchResult r2 = run_benchmark("2P2C 64B",      make_config(2, 2, 64, 4000000/scale));
-        print_result(r2);
-        BenchResult r3 = run_benchmark("4P4C 64B",      make_config(4, 4, 64, 5000000/scale));
-        print_result(r3);
-#if !defined(NDEBUG) || 1
+        BenchResult r = run_benchmark("1P1C 64B",    make_config(1, 1, 64, 3000000/scale));
+        print_result(r);
+    }
+    {
+        BenchResult r = run_benchmark("2P2C 64B",    make_config(2, 2, 64, 4000000/scale));
+        print_result(r);
+    }
+    {
+        BenchResult r = run_benchmark("4P4C 64B",    make_config(4, 4, 64, 5000000/scale));
+        print_result(r);
+    }
+    {
         int hw = std::thread::hardware_concurrency();
-        if (hw >= 16) {
-            BenchResult r4 = run_benchmark("8P8C 64B",  make_config(8, 8, 64, 6000000/scale));
-            print_result(r4);
+        if (hw >= 8) {
+            BenchResult r = run_benchmark("8P8C 64B", make_config(8, 8, 64, 6000000/scale));
+            print_result(r);
+        } else {
+            std::printf("  (8P8C skipped: only %u HW threads)\n", hw);
         }
-#endif
     }
 
-    // ==================================================
-    // 第三组：批量消费模式对比
-    // ==================================================
-    std::printf("\n[Group 3] Batch Mode - 4P4C 64B, batch size=32 vs per-msg\n");
+    std::printf("\n[Group 3] Batch vs Per-msg - 4P4C 64B\n");
     print_header();
     {
-        BenchResult r1 = run_benchmark("Per-msg mode", make_config(4, 4, 64, 5000000/scale, false));
-        print_result(r1);
-        BenchResult r2 = run_benchmark("Batch(32) mode", make_config(4, 4, 64, 5000000/scale, true, 32));
-        print_result(r2);
-        BenchResult r3 = run_benchmark("Batch(128) mode", make_config(4, 4, 64, 5000000/scale, true, 128));
-        print_result(r3);
+        BenchResult r = run_benchmark("Per-msg",      make_config(4, 4, 64, 5000000/scale, false));
+        print_result(r);
+    }
+    {
+        BenchResult r = run_benchmark("Batch(32)",    make_config(4, 4, 64, 5000000/scale, true, 32));
+        print_result(r);
+    }
+    {
+        BenchResult r = run_benchmark("Batch(64)",    make_config(4, 4, 64, 5000000/scale, true, 64));
+        print_result(r);
+    }
+    {
+        BenchResult r = run_benchmark("Batch(128)",   make_config(4, 4, 64, 5000000/scale, true, 128));
+        print_result(r);
     }
 
-    // ==================================================
-    // 第四组：端到端延迟微基准（单线程乒乓）
-    // ==================================================
-    std::printf("\n[Group 4] E2E Latency Microbenchmark (single thread ping-pong)\n");
+    std::printf("\n[Group 4] E2E Latency (single thread ping-pong)\n");
     print_header();
     {
-        BenchResult r1 = run_latency_bench("Latency 64B", 64);
-        print_result(r1);
-        BenchResult r2 = run_latency_bench("Latency 1KB", 1024);
-        print_result(r2);
+        BenchResult r = run_latency_bench("Lat 64B",  64);
+        print_result(r);
+    }
+    {
+        BenchResult r = run_latency_bench("Lat 256B", 256);
+        print_result(r);
+    }
+    {
+        BenchResult r = run_latency_bench("Lat 1KB",  1024);
+        print_result(r);
+    }
+    {
+        BenchResult r = run_latency_bench("Lat 4KB",  4096);
+        print_result(r);
     }
 
-    // ==================================================
-    // 总结
-    // ==================================================
-    std::printf("\n[MemoryPool Stats on Exit]\n");
-    auto& pool = mq::MemoryPool::instance();
-    for (std::size_t i = 0; i < 5; ++i) {
-        std::printf("  Slab cls%zu (%5zuB): inuse=%zu, free=%zu\n",
-            i, mq::MemoryPool::SLAB_SIZES[i],
-            pool.slab_alloc_count(i), pool.slab_free_count(i));
-    }
-    std::printf("  Big blocks: %zu, Total bytes: %zu (%.2f MB)\n",
-        pool.big_block_count(),
-        pool.total_bytes_used(),
-        pool.total_bytes_used() / 1024.0 / 1024.0);
-
-    mq::MemoryPool::instance().shutdown();
+    print_memory_report();
     std::printf("\nBenchmark complete.\n\n");
     return 0;
 }

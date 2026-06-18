@@ -14,10 +14,7 @@ MessageQueue::MessageQueue(const Config& cfg)
 MessageQueue::~MessageQueue() {
     LockGuard<RWSpinLock> wlock(meta_lock_);
     active_ = false;
-    // ring_ 析构会自动释放所有未消费载荷（见 RingBuffer dtor）
 }
-
-// ==================== 生产者 ====================
 
 bool MessageQueue::publish(MessageBuilder&& builder, std::uint64_t timeout_ns) {
     SharedLockGuard<RWSpinLock> rlock(meta_lock_);
@@ -30,11 +27,17 @@ bool MessageQueue::publish(MessageBuilder&& builder, std::uint64_t timeout_ns) {
     const std::uint32_t topic = builder.topic_id();
     const auto ts = std::chrono::steady_clock::now();
 
+    bool ok;
     if (timeout_ns == 0) {
-        // 无限等待
-        return ring_->push(ptr, size, topic, ts, 0);
+        ok = ring_->push(ptr, size, topic, ts, 0);
+    } else {
+        ok = ring_->push(ptr, size, topic, ts, timeout_ns);
     }
-    return ring_->push(ptr, size, topic, ts, timeout_ns);
+
+    if (!ok) {
+        MemoryPool::release(ptr);
+    }
+    return ok;
 }
 
 bool MessageQueue::publish_copy(const void* data, std::size_t size,
@@ -52,8 +55,6 @@ bool MessageQueue::publish_copy(const void* data, std::size_t size,
     }
 }
 
-// ==================== 消费者 ====================
-
 void MessageQueue::slot_to_view(const MessageSlot& slot, MessageView& view) {
     view.payload = MemoryPool::make_shared_view(slot.payload_ptr, slot.payload_size);
     view.size = slot.payload_size;
@@ -62,8 +63,6 @@ void MessageQueue::slot_to_view(const MessageSlot& slot, MessageView& view) {
     const auto now = std::chrono::steady_clock::now();
     view.e2e_latency_ns = static_cast<std::uint64_t>(
         std::chrono::duration_cast<std::chrono::nanoseconds>(now - slot.produce_ts).count());
-    // slot.payload_ptr 的引用计数由 shared_ptr 管理（make_shared_view 已 add_ref），
-    // 此处再调用一次 release 抵消 slot 自身的引用（push时的初始ref）
     MemoryPool::release(slot.payload_ptr);
 }
 
@@ -109,8 +108,6 @@ std::size_t MessageQueue::pop_batch(std::vector<MessageView>& out,
     }
     return got;
 }
-
-// ==================== 状态查询 ====================
 
 std::size_t MessageQueue::size() const {
     SharedLockGuard<RWSpinLock> rlock(meta_lock_);

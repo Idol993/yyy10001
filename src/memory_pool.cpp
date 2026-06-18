@@ -1,4 +1,5 @@
 #include "mq/memory_pool.h"
+#include "mq/platform.h"
 #include <cstdio>
 #include <stdexcept>
 #include <algorithm>
@@ -23,7 +24,6 @@ MemoryPool::~MemoryPool() {
 }
 
 std::size_t MemoryPool::select_slab_class(std::size_t size) noexcept {
-    // 线性查找（仅5档，可接受）；若超过最大档位返回 SLAB_CLASSES 表示走大块
     for (std::size_t i = 0; i < SLAB_CLASSES; ++i) {
         if (size <= SLAB_SIZES[i]) return i;
     }
@@ -35,7 +35,6 @@ MemoryPool::BlockHeader* MemoryPool::allocate_slab(std::size_t cls) {
     LockGuard<SpinLock> guard(sc.lock);
 
     if (sc.free_list) {
-        // free_list非空：O(1)摘取头节点
         BlockHeader* hdr = sc.free_list;
         sc.free_list = hdr->next;
         hdr->next = nullptr;
@@ -44,16 +43,14 @@ MemoryPool::BlockHeader* MemoryPool::allocate_slab(std::size_t cls) {
         return hdr;
     }
 
-    // free_list空：批量分配Arena（一次分配256块，减少syscall次数）
     constexpr std::size_t BLOCKS_PER_ARENA = 256;
     const std::size_t total_bytes = BLOCKS_PER_ARENA * sc.block_bytes;
-    void* arena = std::aligned_alloc(CACHE_LINE_SIZE, total_bytes);
+    void* arena = aligned_alloc_wrapper(CACHE_LINE_SIZE, total_bytes);
     if (!arena) {
         throw std::bad_alloc();
     }
     sc.arena_bases.push_back(arena);
 
-    // 在Arena内构造所有BlockHeader并联入free_list（跳过第0块，立即返回）
     std::uint8_t* base = reinterpret_cast<std::uint8_t*>(arena);
     for (std::size_t i = BLOCKS_PER_ARENA - 1; i >= 1; --i) {
         BlockHeader* hdr = reinterpret_cast<BlockHeader*>(base + i * sc.block_bytes);
@@ -65,7 +62,6 @@ MemoryPool::BlockHeader* MemoryPool::allocate_slab(std::size_t cls) {
         hdr->next = sc.free_list;
         sc.free_list = hdr;
     }
-    // 第0块：直接返回
     BlockHeader* first = reinterpret_cast<BlockHeader*>(base);
     first->magic = BLOCK_MAGIC;
     first->slab_class = static_cast<std::uint32_t>(cls + 1);
@@ -82,7 +78,6 @@ void MemoryPool::free_slab(BlockHeader* hdr) {
     if (cls >= SLAB_CLASSES) return;
     SlabClass& sc = slabs_[cls];
     LockGuard<SpinLock> guard(sc.lock);
-    // 重新挂入free_list头部（LIFO策略，提高CPU缓存命中率）
     hdr->next = sc.free_list;
     hdr->ref_count.store(0, std::memory_order_relaxed);
     sc.free_list = hdr;
@@ -91,20 +86,19 @@ void MemoryPool::free_slab(BlockHeader* hdr) {
 
 MemoryPool::BlockHeader* MemoryPool::allocate_big(std::size_t size) {
     const std::size_t total_bytes = sizeof(BlockHeader) + size;
-    const std::size_t aligned_bytes = (total_bytes + 4095ull) & ~4095ull; // 页对齐
-    void* raw = std::aligned_alloc(4096, aligned_bytes);
+    const std::size_t aligned_bytes = (total_bytes + 4095ull) & ~4095ull;
+    void* raw = aligned_alloc_wrapper(4096, aligned_bytes);
     if (!raw) throw std::bad_alloc();
 
     BlockHeader* hdr = reinterpret_cast<BlockHeader*>(raw);
     hdr->magic = BLOCK_MAGIC;
-    hdr->slab_class = 0; // 0表示大块
+    hdr->slab_class = 0;
     hdr->data_size = size;
     hdr->block_size = aligned_bytes;
     hdr->ref_count.store(1, std::memory_order_relaxed);
     hdr->pool = this;
     hdr->next = nullptr;
 
-    // 记录到大块列表（独占写锁，低频操作）
     {
         LockGuard<RWSpinLock> wlock(big_blocks_lock_);
         big_blocks_.push_back(hdr);
@@ -114,7 +108,6 @@ MemoryPool::BlockHeader* MemoryPool::allocate_big(std::size_t size) {
 }
 
 void MemoryPool::free_big(BlockHeader* hdr) {
-    // 从大块列表移除（共享读 + 条件独占写，先确认存在再写）
     {
         SharedLockGuard<RWSpinLock> rlock(big_blocks_lock_);
         bool found = false;
@@ -131,7 +124,7 @@ void MemoryPool::free_big(BlockHeader* hdr) {
         }
     }
     big_count_.fetch_sub(1, std::memory_order_relaxed);
-    std::free(hdr);
+    aligned_free_wrapper(hdr);
 }
 
 void* MemoryPool::allocate(std::size_t size) {
@@ -156,7 +149,7 @@ void* MemoryPool::allocate(std::size_t size) {
 void MemoryPool::add_ref(void* user_ptr) noexcept {
     if (!user_ptr) return;
     BlockHeader* hdr = header_from_user(user_ptr);
-    if (hdr->magic != BLOCK_MAGIC) return; // 野指针保护
+    if (hdr->magic != BLOCK_MAGIC) return;
     hdr->ref_count.fetch_add(1, std::memory_order_relaxed);
 }
 
@@ -167,10 +160,9 @@ void MemoryPool::release(void* user_ptr) noexcept {
 
     const uint32_t prev = hdr->ref_count.fetch_sub(1, std::memory_order_acq_rel);
     if (prev == 1) {
-        // 引用计数归零，回池
         MemoryPool* pool = hdr->pool;
         if (!pool) {
-            std::free(hdr);
+            aligned_free_wrapper(hdr);
             return;
         }
         if (hdr->slab_class == 0) {
@@ -223,22 +215,20 @@ std::size_t MemoryPool::total_bytes_used() const {
 void MemoryPool::shutdown() {
     if (shutdown_.exchange(true, std::memory_order_acq_rel)) return;
 
-    // 释放所有slab arena
     for (std::size_t i = 0; i < SLAB_CLASSES; ++i) {
         SlabClass& sc = slabs_[i];
         LockGuard<SpinLock> guard(sc.lock);
         for (void* base : sc.arena_bases) {
-            std::free(base);
+            aligned_free_wrapper(base);
         }
         sc.arena_bases.clear();
         sc.free_list = nullptr;
         sc.alloc_count.store(0, std::memory_order_relaxed);
     }
 
-    // 释放所有大块
     LockGuard<RWSpinLock> wlock(big_blocks_lock_);
     for (auto* hdr : big_blocks_) {
-        std::free(hdr);
+        aligned_free_wrapper(hdr);
     }
     big_blocks_.clear();
     big_count_.store(0, std::memory_order_relaxed);

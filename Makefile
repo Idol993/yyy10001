@@ -68,15 +68,23 @@ TEST_BIN  := $(BIN_DIR)/unit_test
 BENCH_SRC := $(TEST_DIR)/benchmark.cpp
 BENCH_BIN := $(BIN_DIR)/benchmark
 
-# -------- 默认目标 --------
-.PHONY: all clean test bench help dirs
+DEMO_SRC  := $(TEST_DIR)/demo_mpmc.cpp
+DEMO_BIN  := $(BIN_DIR)/demo_mpmc
 
-all: dirs $(LIB_TARGET) $(TEST_BIN) $(BENCH_BIN)
+MODES_SRC := $(TEST_DIR)/demo_modes.cpp
+MODES_BIN := $(BIN_DIR)/demo_modes
+
+# -------- 默认目标 --------
+.PHONY: all clean test bench demo modes help dirs
+
+all: dirs $(LIB_TARGET) $(TEST_BIN) $(BENCH_BIN) $(DEMO_BIN) $(MODES_BIN)
 	@echo ""
 	@echo "=== Build complete: $(BUILD) / arch=$(ARCH) ==="
 	@echo "  Static lib : $(LIB_TARGET)"
 	@echo "  Unit test  : $(TEST_BIN)"
 	@echo "  Benchmark  : $(BENCH_BIN)"
+	@echo "  MPMC Demo  : $(DEMO_BIN)"
+	@echo "  Modes Demo : $(MODES_BIN)"
 	@echo ""
 
 # -------- 目录创建 --------
@@ -102,6 +110,16 @@ $(BENCH_BIN): $(BENCH_SRC) $(LIB_TARGET)
 	$(CXX) $(CXXFLAGS) $< -o $@ -L$(LIB_DIR) -lmq $(LDFLAGS)
 	@echo "  LD      $@"
 
+# -------- MPMC Demo --------
+$(DEMO_BIN): $(DEMO_SRC) $(LIB_TARGET)
+	$(CXX) $(CXXFLAGS) $< -o $@ -L$(LIB_DIR) -lmq $(LDFLAGS)
+	@echo "  LD      $@"
+
+# -------- Modes Demo --------
+$(MODES_BIN): $(MODES_SRC) $(LIB_TARGET)
+	$(CXX) $(CXXFLAGS) $< -o $@ -L$(LIB_DIR) -lmq $(LDFLAGS)
+	@echo "  LD      $@"
+
 # -------- 运行目标 --------
 test: $(TEST_BIN)
 	@echo "=== Running Unit Tests ==="
@@ -114,6 +132,14 @@ bench: $(BENCH_BIN)
 bench-full: $(BENCH_BIN)
 	@echo "=== Running Full Benchmark ==="
 	@$(BENCH_BIN) 1
+
+demo: $(DEMO_BIN)
+	@echo "=== Running MPMC Demo (4P 4C 100000 msgs 128B) ==="
+	@$(DEMO_BIN) 4 4 100000 128
+
+modes: $(MODES_BIN)
+	@echo "=== Running Modes Comparison Demo (50000 msgs 128B batch=64) ==="
+	@$(MODES_BIN) 50000 128 64
 
 # -------- 清理 --------
 clean:
@@ -133,6 +159,8 @@ help:
 	@echo "  test          - Build and run unit tests"
 	@echo "  bench         - Run benchmark (quick, scale=5)"
 	@echo "  bench-full    - Run full benchmark (scale=1, may take minutes)"
+	@echo "  demo          - Build and run MPMC demo"
+	@echo "  modes         - Build and run consumption modes comparison demo"
 	@echo "  clean         - Remove all build artifacts"
 	@echo "  help          - Show this message"
 	@echo ""
